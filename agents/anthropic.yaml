@@ -1,0 +1,6 @@
+interface:
+  display_name: "KiPlaylist"
+  short_description: "Generate AI playlists on Spotify, Plex, Tidal, and more"
+  icon_small: "./assets/kiplaylist-small.svg"
+  icon_large: "./assets/kiplaylist.png"
+  default_prompt: "Use $kiplaylist to generate a music playlist."
