@@ -12,12 +12,9 @@ jobs:
   tests:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    strategy:
-      matrix:
-        python: ["3.9", "3.x"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python }}
+          python-version: 3.x
       - run: python -m unittest discover -s tests -v
