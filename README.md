@@ -1,147 +1,67 @@
-# KiPlaylist — OpenClaw Skill
+# KiPlaylist skill for OpenClaw
 
-![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)
-![License: MIT](https://img.shields.io/badge/license-MIT-green)
-![Platforms](https://img.shields.io/badge/platforms-Spotify%20%7C%20Plex%20%7C%20Tidal%20%7C%20YouTube%20Music%20%7C%20Jellyfin-purple)
+Create playlists from a chat with [OpenClaw](https://openclaw.ai), on Spotify, Plex, Jellyfin, Tidal, Deezer,
+YouTube Music or YouTube, with [KiPlaylist](https://kiplaylist.com).
 
-Generate AI-curated music playlists directly from [OpenClaw](https://openclaw.ai) chat.  
-Say *"Create a 90s rock playlist on Spotify"* and the playlist appears in your library in seconds — no web app needed.
+- "Create a playlist of 90s grunge on Spotify"
+- "Make a workout playlist on Plex"
+- "A jazz playlist for concentrating on Tidal with 30 songs"
+- "Add some Metallica to my playlist Metal on Jellyfin"
 
----
+[SKILL.md](SKILL.md) has the options, the rules for the assistant and the settings.
 
-## What It Does
+## Install
 
-The KiPlaylist skill connects OpenClaw to your [kiplaylist.com](https://kiplaylist.com) account. When you ask for a playlist, OpenClaw calls this skill, which:
+You need Python 3.9 or newer, no other packages, and an account at [KiPlaylist](https://kiplaylist.com) with a connected music service.
 
-1. Authenticates with kiplaylist.com using your personal API key
-2. Submits the playlist request with your natural-language description
-3. Polls until the playlist is created (usually 20–60 seconds)
-4. Returns the playlist name, track count, and a direct link
+```sh
+openclaw skills install git:beilke/kiplaylist-openclaw-skill
+```
 
-**Supported platforms:** Spotify · Plex · Tidal · YouTube Music · Jellyfin
+Or clone it into the skills folder of your OpenClaw; the folder must be named `kiplaylist`:
 
----
-
-## Prerequisites
-
-- An [OpenClaw](https://openclaw.ai) instance (self-hosted or cloud)
-- A [kiplaylist.com](https://kiplaylist.com) account with at least one streaming platform connected
-
----
-
-## Installation
-
-```bash
-# Navigate to your OpenClaw skills directory
-cd "$CODEX_HOME/skills"
-
-# Clone the skill (the folder must be named "kiplaylist")
+```sh
 git clone https://github.com/beilke/kiplaylist-openclaw-skill kiplaylist
 ```
 
-Then set your API key in **OpenClaw → Settings → Environment:**
+Then follow [Setup](SKILL.md#setup) and look at the result with `openclaw skills check`.
+The settings in `openclaw.json` do not reach a sandboxed agent, see
+[Skills config](https://docs.openclaw.ai/tools/skills-config).
 
-```
-KIPLAYLIST_API_KEY=your-key-here
-```
+## Update
 
-Reload OpenClaw — the skill activates automatically.
+- Installed with `openclaw`: run the install command again with `--force`. `openclaw skills update` does not
+  cover skills from git.
+- Cloned: `git pull` in the folder of the skill.
 
----
+## How it works
 
-## Getting Your API Key
+1. `POST /api/openclaw/skill/authenticate` at Accounts: your key becomes a sign-in that is valid for one hour.
+2. `POST /api/generate` at KiPlaylist starts the playlist.
+3. `GET /api/status/<task>` every 5 seconds, for at most 5 minutes, until it is done.
 
-1. Log in to [kiplaylist.com](https://kiplaylist.com)
-2. Go to **Settings → Bot Configuration → OpenClaw**
-3. Click **Generate Key**
-4. Copy the key — it is shown **only once**
-5. Paste it into OpenClaw's environment settings as `KIPLAYLIST_API_KEY`
+The key is read from the environment and sent only to the sign-in address. The script uses https only and follows
+no redirects, so the key and the sign-in cannot end up at another address.
 
-> If you lose the key, return to the same page and generate a new one (the old key is revoked automatically).
+## Problems
 
----
+| Message | What to do |
+| --- | --- |
+| `..._API_KEY is not set` | Follow [Setup](SKILL.md#setup) |
+| `The key in ... is wrong or no longer valid` | Create a new key and set it in both skills, KiPlaylist and Travel Agent |
+| `You have run out of AI tokens` | Wait for the next billing cycle or change your plan |
+| `a playlist with this name already exists` | Choose another name, `append` or `overwrite` |
+| `It may still be created` | Look at your playlists before you start it again |
 
-## Usage
+## Development
 
-Just describe the playlist you want in OpenClaw chat. Include the platform name:
-
-```
-Create a playlist of 90s grunge on Spotify
-Make a workout playlist on Plex
-Generate a jazz focus playlist on Tidal with 30 tracks
-Build a best of Metallica playlist on Jellyfin
-90s high-tempo gym bangers on YouTube Music
-```
-
-The skill auto-detects the platform and description — no special syntax required.
-
----
-
-## Supported Platforms
-
-| Platform       | Value expected by the script |
-|----------------|------------------------------|
-| Spotify        | `spotify`                    |
-| Plex           | `plex`                       |
-| Tidal          | `tidal`                      |
-| YouTube Music  | `youtube_music`              |
-| Jellyfin       | `jellyfin`                   |
-
----
-
-## Environment Variables
-
-| Variable                 | Required | Default                          | Description                                       |
-|--------------------------|----------|----------------------------------|---------------------------------------------------|
-| `KIPLAYLIST_API_KEY`     | ✅ Yes   | —                                | Your personal key from kiplaylist.com             |
-| `KIPLAYLIST_AUTH_URL`    | No       | `https://auth.beilke.com.br`     | Override for self-hosted auth service             |
-| `KIPLAYLIST_SERVICE_URL` | No       | `https://kiplaylist.com`         | Override for self-hosted playlist service         |
-
----
-
-## How It Works
-
-```
-OpenClaw AI detects playlist request
-       ↓
-scripts/create_playlist.py is called
-       ↓
-POST /api/openclaw/skill/authenticate  →  short-lived JWT (1 h)
-       ↓
-POST /api/generate  {platform, description, numTracks}  →  taskId
-       ↓
-GET  /api/status/<taskId>  (poll every 5 s, max 120 s)
-       ↓
-✅ Created **Playlist Name** on Spotify with 25 tracks!
-🎵 https://open.spotify.com/playlist/...
+```sh
+python3 -m unittest discover -s tests
 ```
 
-Your API key is exchanged for a short-lived token on every run. No credentials are stored inside OpenClaw.
-
-No third-party Python packages are required — the script uses only the standard library (`urllib`). If `requests` is installed it is used automatically for better error messages.
-
----
-
-## Troubleshooting
-
-| Error message | Cause | Fix |
-|---|---|---|
-| `KIPLAYLIST_API_KEY is not set` | Environment variable missing | Add it in OpenClaw → Settings → Environment |
-| `Authentication failed — your API key is invalid or has been revoked` | Key was regenerated or deleted | Generate a new key at kiplaylist.com → Settings → Bot Configuration → OpenClaw |
-| `You've reached your monthly generation limit` | Subscription token quota used up | Upgrade at kiplaylist.com → Settings → Subscription |
-| `Timed out waiting for playlist generation after 120 seconds` | Slow server response | Try again; the task may still be running |
-
----
-
-## Updating
-
-```bash
-cd "$CODEX_HOME/skills/kiplaylist"
-git pull
-```
-
----
+The tests use a fake app on your computer: no network, no key. `scripts/app_client.py` and `tests/fake_app.py` are
+the same in [travelagent-openclaw-skill](https://github.com/beilke/travelagent-openclaw-skill): change them in both.
 
 ## License
 
-MIT — see [LICENSE](LICENSE)
+MIT, see [LICENSE](LICENSE)

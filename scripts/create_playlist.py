@@ -1,313 +1,109 @@
 #!/usr/bin/env python3
-"""
-KiPlaylist OpenClaw Skill — create_playlist.py
-===============================================
-Generates an AI-curated music playlist on the user's streaming platform
-(Spotify, Plex, Tidal, YouTube Music, Jellyfin) via the kiplaylist.com service.
-
-Usage:
-    python create_playlist.py --description "TEXT" --platform PLATFORM
-                              [--num-tracks N] [--playlist-name TEXT]
-
-Environment variables:
-    KIPLAYLIST_API_KEY      Your personal key from kiplaylist.com (required)
-    KIPLAYLIST_AUTH_URL     Auth service base URL (default: https://auth.beilke.com.br)
-    KIPLAYLIST_SERVICE_URL  Playlist service base URL (default: https://kiplaylist.com)
-
-No third-party dependencies required — uses Python stdlib urllib.
-If the 'requests' package is installed it is used instead (faster, better errors).
-"""
+"""Create a playlist with KiPlaylist. See SKILL.md for setup and use."""
 
 from __future__ import annotations
 
 import argparse
-import json
-import os
-import sys
 import time
-import urllib.error
-import urllib.request
-from typing import Any
+from urllib.parse import quote
 
-# ---------------------------------------------------------------------------
-# Configuration from environment
-# ---------------------------------------------------------------------------
+from app_client import AppError, base_url, call, one_line, read_args, run, sign_in
 
-AUTH_URL = os.getenv("KIPLAYLIST_AUTH_URL", "https://auth.beilke.com.br").rstrip("/")
-SERVICE_URL = os.getenv("KIPLAYLIST_SERVICE_URL", "https://kiplaylist.com").rstrip("/")
-API_KEY = os.getenv("KIPLAYLIST_API_KEY", "")
-
-VALID_PLATFORMS = {"spotify", "plex", "tidal", "youtube_music", "jellyfin"}
-
-# ---------------------------------------------------------------------------
-# HTTP helpers (stdlib urllib — no pip required)
-# ---------------------------------------------------------------------------
-
-try:
-    import requests as _requests  # type: ignore
-    _HAS_REQUESTS = True
-except ImportError:
-    _HAS_REQUESTS = False
+PLATFORMS = {
+    "spotify": "Spotify",
+    "plex": "Plex",
+    "jellyfin": "Jellyfin",
+    "tidal": "Tidal",
+    "deezer": "Deezer",
+    "youtube_music": "YouTube Music",
+    "youtube_video": "YouTube",
+}
+START_WAIT = 90  # seconds
+MAX_WAIT = 300
+POLL_EVERY = 5
+MAX_MISSES = 3  # answers in a row without a usable state
+CHECK_FIRST = "It may still be created: check your playlists before you start it again."
 
 
-def _post(url: str, payload: dict, token: str | None = None) -> dict[str, Any]:
-    """POST JSON payload, return parsed JSON response dict."""
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    body = json.dumps(payload).encode("utf-8")
-
-    if _HAS_REQUESTS:
-        resp = _requests.post(url, data=body, headers=headers, timeout=30)
-        _check_status(resp.status_code, resp.text, url)
-        return resp.json()
-
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+def start(url: str, token: str, args: argparse.Namespace) -> str:
+    """Start the playlist; returns the id of the task."""
+    payload = {"platform": args.platform, "userPhrase": args.description}
+    # Left out, the app uses the user's own default
+    if args.num_tracks:
+        payload["numTracks"] = args.num_tracks
+    if args.playlist_name:
+        payload["playlistName"] = args.playlist_name
+    if args.if_exists:
+        payload["conflictAction"] = args.if_exists
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body_text = exc.read().decode("utf-8", errors="replace")
-        _check_status(exc.code, body_text, url)
-        raise  # unreachable after _check_status exits
-
-
-def _get(url: str, token: str) -> dict[str, Any]:
-    """GET with Authorization header, return parsed JSON response dict."""
-    headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
-
-    if _HAS_REQUESTS:
-        resp = _requests.get(url, headers=headers, timeout=30)
-        _check_status(resp.status_code, resp.text, url)
-        return resp.json()
-
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body_text = exc.read().decode("utf-8", errors="replace")
-        _check_status(exc.code, body_text, url)
-        raise  # unreachable
-
-
-def _check_status(status: int, body: str, url: str) -> None:
-    """Handle specific HTTP error codes with friendly messages."""
-    if status == 200 or status == 201:
-        return  # success
-    if status == 401:
-        print(
-            "❌ Authentication failed — your API key is invalid or has been revoked.\n"
-            "   Generate a new key at kiplaylist.com → Settings → Bot Configuration → OpenClaw.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    if status == 402:
-        print(
-            "⚠️ You've reached your monthly generation limit.\n"
-            "   Visit kiplaylist.com → Settings → Subscription to upgrade your plan\n"
-            "   or wait for your limit to reset next month.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    if status == 400:
-        print(f"❌ Bad request to {url}: {body}", file=sys.stderr)
-        sys.exit(1)
-    if status >= 500:
-        print(
-            f"❌ kiplaylist.com service error (HTTP {status}). Please try again later.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    # Generic fallback
-    print(f"❌ Unexpected HTTP {status} from {url}: {body}", file=sys.stderr)
-    sys.exit(1)
-
-
-# ---------------------------------------------------------------------------
-# Business logic
-# ---------------------------------------------------------------------------
-
-def get_token(api_key: str) -> str:
-    """Exchange the user API key for a short-lived JWT via the auth service."""
-    url = f"{AUTH_URL}/api/openclaw/skill/authenticate"
-    try:
-        resp = _post(url, {"openclaw_api_key": api_key})
-    except SystemExit:
+        task_id = call(f"{url}/api/generate", payload, token, timeout=START_WAIT).get("taskId")
+    except AppError as error:
+        if error.status == 409:
+            raise AppError("Nothing was created: a playlist with this name already exists. Ask the user for another "
+                           "name, or whether to add the songs to it (--if-exists append) or to delete it and "
+                           "create it again (--if-exists overwrite).", 409) from None
+        if error.status == 403:
+            raise AppError("Your account has no access to KiPlaylist, or no active plan or trial.", 403) from None
+        if error.status is None or error.status > 500:  # no answer of the app: it may have started all the same
+            raise AppError(f"{error}\n{CHECK_FIRST}") from None
         raise
-    except Exception as exc:
-        print(f"❌ Could not reach auth service ({AUTH_URL}): {exc}", file=sys.stderr)
-        sys.exit(1)
-
-    if not resp.get("success") or not resp.get("token"):
-        msg = resp.get("message", "unknown error")
-        print(
-            f"❌ Authentication failed: {msg}\n"
-            "   Generate or refresh your key at kiplaylist.com → Settings → Bot Configuration → OpenClaw.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    return resp["token"]
-
-
-def start_generation(
-    token: str,
-    platform: str,
-    description: str,
-    num_tracks: int = 25,
-    playlist_name: str | None = None,
-) -> str:
-    """Submit playlist generation job. Returns task_id."""
-    url = f"{SERVICE_URL}/api/generate"
-    payload: dict[str, Any] = {
-        "platform": platform,
-        "userPhrase": description,
-        "numTracks": num_tracks,
-        "conflictAction": "replace",
-    }
-    if playlist_name:
-        payload["playlistName"] = playlist_name
-
-    try:
-        resp = _post(url, payload, token=token)
-    except SystemExit:
-        raise
-    except Exception as exc:
-        print(f"❌ Could not reach kiplaylist service ({SERVICE_URL}): {exc}", file=sys.stderr)
-        sys.exit(1)
-
-    task_id = resp.get("taskId")
     if not task_id:
-        print(f"❌ Could not start playlist generation. Response: {resp}", file=sys.stderr)
-        sys.exit(1)
-
+        raise AppError("KiPlaylist did not start the playlist.")
     return task_id
 
 
-def poll_until_done(
-    token: str,
-    task_id: str,
-    max_wait: int = 120,
-    interval: int = 5,
-) -> dict[str, Any]:
-    """Poll /api/status/<task_id> until completed or failed."""
-    url = f"{SERVICE_URL}/api/status/{task_id}"
-    elapsed = 0
-
-    while elapsed < max_wait:
-        time.sleep(interval)
-        elapsed += interval
-
+def wait(url: str, token: str, task_id: str) -> dict:
+    """Ask until the playlist is done; one failed answer does not end the wait."""
+    misses = 0
+    end = time.monotonic() + MAX_WAIT
+    while time.monotonic() < end:
+        time.sleep(POLL_EVERY)
         try:
-            data = _get(url, token)
-        except SystemExit:
-            raise
-        except Exception as exc:
-            print(f"❌ Error polling status: {exc}", file=sys.stderr)
-            sys.exit(1)
-
-        task = data.get("task", {})
+            data = call(f"{url}/api/status/{quote(str(task_id), safe='')}", token=token)
+        except AppError:
+            data = {}
+        task = data.get("task") or {}
         status = task.get("status")
-
-        if status == "completed":
-            return data.get("result") or {}
-
         if status == "failed":
-            error = task.get("error") or data.get("message") or "unknown error"
-            print(f"❌ Playlist generation failed: {error}", file=sys.stderr)
-            sys.exit(1)
+            raise AppError(f"The playlist was not created: {one_line(task.get('error') or 'unknown reason')}")
+        if status == "completed" and data.get("result"):
+            return data["result"]
+        misses = 0 if status in ("pending", "running") else misses + 1
+        if misses >= MAX_MISSES:
+            raise AppError(f"KiPlaylist does not say how the playlist is going. {CHECK_FIRST}")
+    raise AppError(f"The playlist was not ready after {MAX_WAIT // 60} minutes. {CHECK_FIRST}")
 
-        # Still processing — continue polling
-        # (statuses: "pending", "processing", "queued", etc.)
-
-    print(
-        f"❌ Timed out waiting for playlist generation after {max_wait} seconds.\n"
-        "   The task may still be running on kiplaylist.com — try again in a moment.",
-        file=sys.stderr,
-    )
-    sys.exit(1)
-
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
 
 def main() -> None:
-    # Guard: ensure the API key is configured
-    if not API_KEY:
-        print(
-            "❌ KIPLAYLIST_API_KEY is not set.\n\n"
-            "To set up the KiPlaylist skill:\n"
-            "  1. Go to kiplaylist.com → Settings → Bot Configuration → OpenClaw\n"
-            "  2. Click 'Generate Key' and copy the key\n"
-            "  3. Add KIPLAYLIST_API_KEY=<key> to your OpenClaw environment settings\n"
-            "  4. Reload OpenClaw",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description="Create a playlist with KiPlaylist", allow_abbrev=False,
+                                     epilog="--json alone reads these options as a JSON object from stdin.")
+    parser.add_argument("--description", required=True, help="the playlist in the user's words")
+    parser.add_argument("--platform", required=True, choices=PLATFORMS)
+    parser.add_argument("--playlist-name", metavar="TEXT", help="default: the name in the user's KiPlaylist settings")
+    parser.add_argument("--num-tracks", type=int, metavar="N",
+                        help="5 to 100; default: the number in the user's KiPlaylist settings")
+    parser.add_argument("--if-exists", choices=("append", "overwrite"),
+                        help="when a playlist has this name: add the songs, or delete it and create it again; "
+                             "default: create nothing and say so")
+    args = read_args(parser)
+    args.description = args.description.strip()
+    args.playlist_name = (args.playlist_name or "").strip()
+    if not args.description:
+        parser.error("the description is empty")
+    if args.num_tracks is not None and not 5 <= args.num_tracks <= 100:
+        parser.error("--num-tracks must be 5 to 100")
 
-    parser = argparse.ArgumentParser(
-        description="Generate an AI playlist on a streaming platform via kiplaylist.com"
-    )
-    parser.add_argument(
-        "--description",
-        required=True,
-        help="Natural language description of the desired playlist",
-    )
-    parser.add_argument(
-        "--platform",
-        required=True,
-        choices=sorted(VALID_PLATFORMS),
-        help="Streaming platform to create the playlist on",
-    )
-    parser.add_argument(
-        "--num-tracks",
-        type=int,
-        default=25,
-        metavar="N",
-        help="Number of tracks to include (5–50, default: 25)",
-    )
-    parser.add_argument(
-        "--playlist-name",
-        default=None,
-        metavar="TEXT",
-        help="Optional custom playlist name (AI generates one if omitted)",
-    )
-    args = parser.parse_args()
+    url = base_url("KIPLAYLIST_SERVICE_URL", "https://kiplaylist.com")
+    token = sign_in("KIPLAYLIST_API_KEY", "KIPLAYLIST_AUTH_URL")
+    result = wait(url, token, start(url, token, args))
 
-    # Clamp num_tracks to valid range
-    num_tracks = max(5, min(50, args.num_tracks))
-
-    # Step 1: authenticate
-    token = get_token(API_KEY)
-
-    # Step 2: submit generation job
-    task_id = start_generation(
-        token=token,
-        platform=args.platform,
-        description=args.description,
-        num_tracks=num_tracks,
-        playlist_name=args.playlist_name,
-    )
-
-    # Step 3: poll for completion
-    result = poll_until_done(token, task_id)
-
-    # Step 4: print result (OpenClaw captures stdout)
-    name = (
-        result.get("playlist_name")
-        or args.playlist_name
-        or "AI Generated Playlist"
-    )
-    count = result.get("track_count") or num_tracks
-    url = result.get("playlist_url") or result.get("playlist_web_url") or ""
-
-    platform_label = args.platform.replace("_", " ").title()
-    print(f"✅ Created **{name}** on {platform_label} with {count} tracks!")
-    if url:
-        print(f"🎵 {url}")
+    name = one_line(result.get("playlist_name") or args.playlist_name or "Playlist")
+    done = "Added to" if args.if_exists == "append" else "Created"
+    print(f"✅ {done} **{name}** on {PLATFORMS[args.platform]}: {result.get('track_count', '?')} tracks")
+    link = str(result.get("playlist_url") or result.get("playlist_web_url") or "")
+    if link.startswith(("https://", "http://")):
+        print(f"🎵 {one_line(link, 1000)}")
 
 
 if __name__ == "__main__":
-    main()
+    run(main)
